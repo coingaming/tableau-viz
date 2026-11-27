@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const VERSION = 'v4';
+  const VERSION = 'v5';
   const DATE_PARTS = ['YEAR', 'QUARTER', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND'];
   let specDebug = '';
   const statusEl = document.getElementById('status');
@@ -42,8 +42,11 @@
       const marks = spec.marksSpecifications[spec.activeMarksSpecificationIndex];
       specDebug = 'marks=' + spec.marksSpecifications.length + ' idx=' + spec.activeMarksSpecificationIndex +
         ' enc=[' + (marks.encodings || []).map((e) => e.id + ':' + (e.field ? e.field.name : 'nofield')).join(', ') + ']';
+      // Fields dropped on the extension's tile report as id 'detail' here, so take every
+      // encoding that carries a field, in Marks card order, without duplicates.
+      const seen = {};
       return (marks.encodings || [])
-        .filter((e) => e.id === 'data' && e.field)
+        .filter((e) => e.field && !seen[e.field.name] && (seen[e.field.name] = true))
         .map((e) => ({ name: e.field.name, role: e.field.role }));
     } catch (err) {
       console.warn('Could not read visual specification', err);
