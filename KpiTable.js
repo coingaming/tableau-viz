@@ -2,8 +2,10 @@
 (function () {
   'use strict';
 
+  const VERSION = 'v3';
   const statusEl = document.getElementById('status');
   const wrapEl = document.getElementById('table-wrap');
+  const TEXT_TYPES = ['string', 'bool', 'date', 'date-time'];
 
   function setStatus(message) {
     statusEl.textContent = message;
@@ -31,44 +33,88 @@
     return c.fieldName || c.caption || c.name || ('Field ' + (i + 1));
   }
 
-  // Tableau returns Measure Names / Measure Values as a long table:
-  //   Measure Names | Calendar month | Measure Values
-  // This turns it back into a wide table: one row per dimension combination,
-  // one column per measure. Cell text uses Tableau's formatted values.
-  function normalize(columns, rows) {
+  // Fields on the "data" encoding, in the order they sit on the Marks card.
+  async function getSpecFields(worksheet) {
+    try {
+      const spec = await worksheet.getVisualSpecificationAsync();
+      const marks = spec.marksSpecifications[spec.activeMarksSpecificationIndex];
+      return (marks.encodings || [])
+        .filter((e) => e.id === 'data' && e.field)
+        .map((e) => ({ name: e.field.name, role: e.field.role }));
+    } catch (err) {
+      console.warn('Could not read visual specification', err);
+      return [];
+    }
+  }
+
+  function findSpec(specFields, name) {
+    const lower = String(name).toLowerCase();
+    const idx = specFields.findIndex((f) => String(f.name).toLowerCase() === lower);
+    return idx < 0 ? null : { pos: idx, role: specFields[idx].role };
+  }
+
+  function byPos(a, b) {
+    return (a.pos - b.pos) || (a.i - b.i);
+  }
+
+  // Builds a wide table: dimensions first (in Marks card order), then measures.
+  // Handles Measure Names / Measure Values, which Tableau returns as a long table.
+  function normalize(columns, rows, specFields) {
     const names = columns.map(columnName);
     const mnIdx = names.findIndex((n) => n.toLowerCase() === 'measure names');
     const mvIdx = names.findIndex((n) => n.toLowerCase() === 'measure values');
+    const pos = (i) => { const s = findSpec(specFields, names[i]); return s ? s.pos : 1e6; };
 
-    if (mnIdx < 0 || mvIdx < 0) {
-      return { headers: names, rows: rows.map((row) => row.map(cellText)) };
+    if (mnIdx >= 0 && mvIdx >= 0) {
+      const dimIdx = names.map((_, i) => ({ i: i, pos: pos(i) }))
+        .filter((o) => o.i !== mnIdx && o.i !== mvIdx)
+        .sort(byPos)
+        .map((o) => o.i);
+      const measureOrder = [];
+      const groups = new Map();
+
+      rows.forEach((row) => {
+        const dims = dimIdx.map((i) => cellText(row[i]));
+        const key = JSON.stringify(dims);
+        const measure = cellText(row[mnIdx]);
+        if (measureOrder.indexOf(measure) === -1) measureOrder.push(measure);
+        let group = groups.get(key);
+        if (!group) {
+          group = { dims: dims, values: {} };
+          groups.set(key, group);
+        }
+        group.values[measure] = cellText(row[mvIdx]);
+      });
+
+      return {
+        headers: dimIdx.map((i) => names[i]).concat(measureOrder),
+        isMeasure: dimIdx.map(() => false).concat(measureOrder.map(() => true)),
+        rows: Array.from(groups.values()).map((g) =>
+          g.dims.concat(measureOrder.map((m) => (m in g.values ? g.values[m] : ''))))
+      };
     }
 
-    const dimIdx = names.map((_, i) => i).filter((i) => i !== mnIdx && i !== mvIdx);
-    const measureOrder = [];
-    const groups = new Map();
-
-    rows.forEach((row) => {
-      const dims = dimIdx.map((i) => cellText(row[i]));
-      const key = JSON.stringify(dims);
-      const measure = cellText(row[mnIdx]);
-      if (measureOrder.indexOf(measure) === -1) measureOrder.push(measure);
-      let group = groups.get(key);
-      if (!group) {
-        group = { dims: dims, values: {} };
-        groups.set(key, group);
-      }
-      group.values[measure] = cellText(row[mvIdx]);
+    const dims = [];
+    const measures = [];
+    columns.forEach((c, i) => {
+      const s = findSpec(specFields, names[i]);
+      const isDim = s && s.role
+        ? s.role === 'dimension'
+        : TEXT_TYPES.indexOf(c.dataType) >= 0;
+      (isDim ? dims : measures).push({ i: i, pos: pos(i) });
     });
+    dims.sort(byPos);
+    measures.sort(byPos);
+    const order = dims.concat(measures).map((o) => o.i);
 
-    const headers = dimIdx.map((i) => names[i]).concat(measureOrder);
-    const wideRows = Array.from(groups.values()).map((g) =>
-      g.dims.concat(measureOrder.map((m) => (m in g.values ? g.values[m] : ''))));
-
-    return { headers: headers, rows: wideRows };
+    return {
+      headers: order.map((i) => names[i]),
+      isMeasure: order.map((i) => measures.some((m) => m.i === i)),
+      rows: rows.map((row) => order.map((i) => cellText(row[i])))
+    };
   }
 
-  function renderTable(dataTable) {
+  function renderTable(dataTable, specFields) {
     const columns = dataTable.columns || [];
     const rawRows = dataTable.data || [];
 
@@ -78,8 +124,7 @@
       return;
     }
 
-    console.log('KpiTable v2 columns:', columns.map(columnName));
-    const table = normalize(columns, rawRows);
+    const table = normalize(columns, rawRows, specFields);
 
     const headers = table.headers.map((name) => '<th>' + escapeHtml(name) + '</th>').join('');
 
@@ -87,11 +132,13 @@
       const rowLabel = values.join(' ').toLowerCase();
       const isTotal = /(^|\s)(grand\s+total|total)(\s|$)/i.test(rowLabel);
       const cells = values.map((value, i) => {
-        const numeric = Number(String(value).replace(/[,\s€$£%]/g, '').replace(/\((.*)\)/, '-$1'));
         let cls = '';
-        if (i > 0 && value !== '' && Number.isFinite(numeric)) {
-          if (numeric < 0) cls = 'negative';
-          else if (numeric > 0) cls = 'positive';
+        if (table.isMeasure[i] && value !== '') {
+          const numeric = Number(String(value).replace(/[,\s€$£%]/g, '').replace(/\((.*)\)/, '-$1'));
+          if (Number.isFinite(numeric)) {
+            if (numeric < 0) cls = 'negative';
+            else if (numeric > 0) cls = 'positive';
+          }
         }
         return '<td class="' + cls + '">' + escapeHtml(value) + '</td>';
       }).join('');
@@ -99,16 +146,19 @@
     }).join('');
 
     wrapEl.innerHTML = '<table><thead><tr>' + headers + '</tr></thead><tbody>' + body + '</tbody></table>';
-    setStatus('v2 · ' + table.rows.length + ' rows · ' + table.headers.length + ' columns · raw: ' + columns.map(columnName).join(' | '));
+    // Temporary diagnostic: remove once ordering and colors are confirmed.
+    setStatus(VERSION + ' · ' + table.rows.length + ' rows · raw: ' + columns.map(columnName).join(' | ') +
+      ' · spec: ' + specFields.map((f) => f.name + '(' + f.role + ')').join(' | '));
   }
 
   async function refresh() {
     try {
       const worksheet = tableau.extensions.worksheetContent.worksheet;
+      const specFields = await getSpecFields(worksheet);
       const reader = await worksheet.getSummaryDataReaderAsync();
       try {
         const dataTable = await reader.getAllPagesAsync();
-        renderTable(dataTable);
+        renderTable(dataTable, specFields);
       } finally {
         await reader.releaseAsync();
       }
