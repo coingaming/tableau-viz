@@ -2,7 +2,9 @@
 (function () {
   'use strict';
 
-  const VERSION = 'v3';
+  const VERSION = 'v4';
+  const DATE_PARTS = ['YEAR', 'QUARTER', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND'];
+  let specDebug = '';
   const statusEl = document.getElementById('status');
   const wrapEl = document.getElementById('table-wrap');
   const TEXT_TYPES = ['string', 'bool', 'date', 'date-time'];
@@ -38,11 +40,14 @@
     try {
       const spec = await worksheet.getVisualSpecificationAsync();
       const marks = spec.marksSpecifications[spec.activeMarksSpecificationIndex];
+      specDebug = 'marks=' + spec.marksSpecifications.length + ' idx=' + spec.activeMarksSpecificationIndex +
+        ' enc=[' + (marks.encodings || []).map((e) => e.id + ':' + (e.field ? e.field.name : 'nofield')).join(', ') + ']';
       return (marks.encodings || [])
         .filter((e) => e.id === 'data' && e.field)
         .map((e) => ({ name: e.field.name, role: e.field.role }));
     } catch (err) {
       console.warn('Could not read visual specification', err);
+      specDebug = 'ERR ' + (err && err.message ? err.message : err);
       return [];
     }
   }
@@ -63,7 +68,14 @@
     const names = columns.map(columnName);
     const mnIdx = names.findIndex((n) => n.toLowerCase() === 'measure names');
     const mvIdx = names.findIndex((n) => n.toLowerCase() === 'measure values');
-    const pos = (i) => { const s = findSpec(specFields, names[i]); return s ? s.pos : 1e6; };
+    // Marks card position if known; otherwise date parts go coarse to fine (YEAR, QUARTER, MONTH...).
+    const pos = (i) => {
+      const s = findSpec(specFields, names[i]);
+      if (s) return s.pos;
+      const m = /^([A-Z]+)\(/i.exec(names[i]);
+      const rank = m ? DATE_PARTS.indexOf(m[1].toUpperCase()) : -1;
+      return 1e6 + (rank < 0 ? 99 : rank);
+    };
 
     if (mnIdx >= 0 && mvIdx >= 0) {
       const dimIdx = names.map((_, i) => ({ i: i, pos: pos(i) }))
@@ -148,7 +160,7 @@
     wrapEl.innerHTML = '<table><thead><tr>' + headers + '</tr></thead><tbody>' + body + '</tbody></table>';
     // Temporary diagnostic: remove once ordering and colors are confirmed.
     setStatus(VERSION + ' · ' + table.rows.length + ' rows · raw: ' + columns.map(columnName).join(' | ') +
-      ' · spec: ' + specFields.map((f) => f.name + '(' + f.role + ')').join(' | '));
+      ' · spec: ' + specDebug);
   }
 
   async function refresh() {
