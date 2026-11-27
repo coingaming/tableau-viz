@@ -27,9 +27,50 @@
     return String(dataValue);
   }
 
+  function columnName(c, i) {
+    return c.fieldName || c.caption || c.name || ('Field ' + (i + 1));
+  }
+
+  // Tableau returns Measure Names / Measure Values as a long table:
+  //   Measure Names | Calendar month | Measure Values
+  // This turns it back into a wide table: one row per dimension combination,
+  // one column per measure. Cell text uses Tableau's formatted values.
+  function normalize(columns, rows) {
+    const names = columns.map(columnName);
+    const mnIdx = names.findIndex((n) => n.toLowerCase() === 'measure names');
+    const mvIdx = names.findIndex((n) => n.toLowerCase() === 'measure values');
+
+    if (mnIdx < 0 || mvIdx < 0) {
+      return { headers: names, rows: rows.map((row) => row.map(cellText)) };
+    }
+
+    const dimIdx = names.map((_, i) => i).filter((i) => i !== mnIdx && i !== mvIdx);
+    const measureOrder = [];
+    const groups = new Map();
+
+    rows.forEach((row) => {
+      const dims = dimIdx.map((i) => cellText(row[i]));
+      const key = JSON.stringify(dims);
+      const measure = cellText(row[mnIdx]);
+      if (measureOrder.indexOf(measure) === -1) measureOrder.push(measure);
+      let group = groups.get(key);
+      if (!group) {
+        group = { dims: dims, values: {} };
+        groups.set(key, group);
+      }
+      group.values[measure] = cellText(row[mvIdx]);
+    });
+
+    const headers = dimIdx.map((i) => names[i]).concat(measureOrder);
+    const wideRows = Array.from(groups.values()).map((g) =>
+      g.dims.concat(measureOrder.map((m) => (m in g.values ? g.values[m] : ''))));
+
+    return { headers: headers, rows: wideRows };
+  }
+
   function renderTable(dataTable) {
     const columns = dataTable.columns || [];
-    const rows = dataTable.data || [];
+    const rawRows = dataTable.data || [];
 
     if (!columns.length) {
       wrapEl.innerHTML = '<div class="empty"><strong>No fields assigned</strong><span>Drag fields onto the Data tile in the Marks card.</span></div>';
@@ -37,13 +78,11 @@
       return;
     }
 
-    const headers = columns.map((c, i) => {
-      const name = c.fieldName || c.caption || c.name || ('Field ' + (i + 1));
-      return '<th>' + escapeHtml(name) + '</th>';
-    }).join('');
+    const table = normalize(columns, rawRows);
 
-    const body = rows.map((row) => {
-      const values = row.map(cellText);
+    const headers = table.headers.map((name) => '<th>' + escapeHtml(name) + '</th>').join('');
+
+    const body = table.rows.map((values) => {
       const rowLabel = values.join(' ').toLowerCase();
       const isTotal = /(^|\s)(grand\s+total|total)(\s|$)/i.test(rowLabel);
       const cells = values.map((value, i) => {
@@ -59,7 +98,7 @@
     }).join('');
 
     wrapEl.innerHTML = '<table><thead><tr>' + headers + '</tr></thead><tbody>' + body + '</tbody></table>';
-    setStatus(rows.length + ' rows · ' + columns.length + ' columns');
+    setStatus(table.rows.length + ' rows · ' + table.headers.length + ' columns');
   }
 
   async function refresh() {
