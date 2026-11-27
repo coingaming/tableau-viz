@@ -78,6 +78,7 @@
       return;
     }
 
+    console.log('KpiTable v2 columns:', columns.map(columnName));
     const table = normalize(columns, rawRows);
 
     const headers = table.headers.map((name) => '<th>' + escapeHtml(name) + '</th>').join('');
@@ -98,7 +99,7 @@
     }).join('');
 
     wrapEl.innerHTML = '<table><thead><tr>' + headers + '</tr></thead><tbody>' + body + '</tbody></table>';
-    setStatus(table.rows.length + ' rows · ' + table.headers.length + ' columns');
+    setStatus('v2 · ' + table.rows.length + ' rows · ' + table.headers.length + ' columns · raw: ' + columns.map(columnName).join(' | '));
   }
 
   async function refresh() {
