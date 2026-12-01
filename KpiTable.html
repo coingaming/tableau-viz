@@ -4,9 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Custom KPI Table</title>
-  <link rel="stylesheet" href="./KpiTable.css?v=6">
   <script src="./lib/tableau.extensions.1.latest.js"></script>
-  <script defer src="./KpiTable.js?v=6"></script>
 </head>
 <body>
   <main class="app">
@@ -28,5 +26,19 @@
     </section>
     <footer>Prototype · Summary data from the current Tableau worksheet</footer>
   </main>
+  <script>
+    // Loads the stylesheet and script with a fresh timestamp each time, so edits to
+    // KpiTable.css / KpiTable.js are picked up without changing this file again.
+    (function () {
+      var v = Date.now();
+      var l = document.createElement('link');
+      l.rel = 'stylesheet';
+      l.href = './KpiTable.css?v=' + v;
+      document.head.appendChild(l);
+      var s = document.createElement('script');
+      s.src = './KpiTable.js?v=' + v;
+      document.body.appendChild(s);
+    }());
+  </script>
 </body>
 </html>
