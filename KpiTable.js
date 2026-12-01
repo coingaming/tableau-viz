@@ -2,13 +2,14 @@
 (function () {
   'use strict';
 
-  const VERSION = 'v6';
+  const VERSION = 'v7';
   const DATE_PARTS = ['YEAR', 'QUARTER', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND'];
   const TEXT_TYPES = ['string', 'bool', 'date', 'date-time'];
   const LS_KEY = 'kpitable.cfg';
 
-  const statusEl = document.getElementById('status');
-  const wrapEl = document.getElementById('table-wrap');
+  let statusEl = null;       // looked up in start(), once the page is ready
+  let wrapEl = null;
+  let lastStatus = '';
 
   let lastTable = null;      // normalized table currently on screen
   let params = [];           // worksheet parameters
@@ -20,7 +21,10 @@
   const listened = {};
 
   // ---------- helpers ----------
-  function setStatus(message) { statusEl.textContent = message; }
+  function setStatus(message) {
+    lastStatus = message;
+    if (statusEl) statusEl.textContent = message;
+  }
 
   function escapeHtml(value) {
     return String(value == null ? '' : value)
@@ -218,10 +222,40 @@
   }
 
   // ---------- header labels from parameters ----------
+  // Columns whose name contains "Dynamic" (e.g. "Dynamic Dimension") take the title from
+  // the parameter whose name shares the most words with the column name.
+  const STOP_WORDS = ['dynamic', 'select', 'selected', 'selector', 'selection', 'pick', 'choose', 'chosen',
+    'parameter', 'param', 'by', 'the', 'a', 'of', 'for', 'sel'];
+  function words(s) {
+    return String(s).toLowerCase().split(/[^a-z0-9]+/)
+      .filter((w) => w && STOP_WORDS.indexOf(w) < 0).map((w) => w.replace(/s$/, ''));
+  }
+  function isDynamicName(name) { return /dynamic/i.test(name); }
+
+  function autoParam(name) {
+    if (!isDynamicName(name) || !params.length) return null;
+    const cw = words(name);
+    let best = null;
+    let bestScore = 0;
+    let tie = false;
+    params.forEach((p) => {
+      const pw = words(p.name);
+      const score = cw.filter((w) => pw.indexOf(w) >= 0).length;
+      if (score > bestScore) { best = p; bestScore = score; tie = false; } else if (score > 0 && score === bestScore) tie = true;
+    });
+    if (best && !tie) return best;
+    return params.length === 1 ? params[0] : null;
+  }
+
+  function paramFor(name) {
+    const o = cfg.headerParams[name];
+    if (o === '__none') return null;
+    if (o) return params.find((x) => x.name === o) || null;
+    return autoParam(name);
+  }
+
   function headerLabel(name) {
-    const pname = cfg.headerParams[name];
-    if (!pname) return name;
-    const p = params.find((x) => x.name === pname);
+    const p = paramFor(name);
     if (!p || !p.currentValue) return name;
     const cv = p.currentValue;
     const text = cv.formattedValue != null && cv.formattedValue !== '' ? cv.formattedValue : cv.value;
@@ -355,22 +389,31 @@
       ? cfg.rules.map((r) => ruleHtml(r, measures)).join('')
       : '<div class="kpi-hint">No rules yet. With no rules every value uses the same text color.</div>';
 
+    // Only "Dynamic ..." columns (or ones you overrode earlier) are listed; the match is automatic.
+    const dynCols = headers.filter((h) => isDynamicName(h) || cfg.headerParams[h]);
     let hp;
     if (!params.length) {
       hp = '<div class="kpi-hint">' + escapeHtml(paramsNote || 'No parameters found on this worksheet.') + '</div>';
+    } else if (!dynCols.length) {
+      hp = '<div class="kpi-hint">No dynamic columns on this sheet. A column whose name contains "Dynamic" automatically shows the selected parameter value as its title.</div>';
     } else {
-      hp = headers.map((h) => '<div class="kpi-row"><span class="kpi-col">' + escapeHtml(h) + '</span>' +
-        '<select data-hp="' + escapeHtml(h) + '">' + opt('', 'Own name', !cfg.headerParams[h]) +
-        params.map((p) => opt(p.name, 'Parameter: ' + p.name, cfg.headerParams[h] === p.name)).join('') +
-        '</select></div>').join('');
+      hp = dynCols.map((h) => {
+        const auto = autoParam(h);
+        return '<div class="kpi-row"><span class="kpi-col">' + escapeHtml(h) + '</span>' +
+          '<select data-hp="' + escapeHtml(h) + '">' +
+          opt('', 'Auto (' + (auto ? auto.name : 'no match') + ')', !cfg.headerParams[h]) +
+          opt('__none', 'Own name', cfg.headerParams[h] === '__none') +
+          params.map((p) => opt(p.name, p.name, cfg.headerParams[h] === p.name)).join('') +
+          '</select></div>';
+      }).join('');
     }
 
     panelEl.innerHTML =
       '<div class="kpi-panel-head"><strong>Settings</strong><button class="kpi-x" data-action="close" title="Close">×</button></div>' +
       '<h3>Conditional formatting</h3>' + rules +
       '<button class="kpi-link" data-action="add-rule">+ Add rule</button>' +
-      '<h3>Header names from parameters</h3>' +
-      '<div class="kpi-hint">Show the parameter\'s selected value as the column title.</div>' + hp +
+      '<h3>Dynamic column titles</h3>' +
+      '<div class="kpi-hint">Titles follow the parameter that is currently selected.</div>' + hp +
       '<div class="kpi-hint" id="kpi-savemsg">' + escapeHtml(saveMsg) + '</div>';
   }
 
@@ -426,12 +469,14 @@
     const card = document.querySelector('.table-card');
     const bar = document.createElement('div');
     bar.className = 'kpi-toolbar';
-    bar.innerHTML = '<button id="kpi-settings-btn" class="kpi-btn">Settings</button>';
+    bar.innerHTML = '<button id="kpi-export-btn" class="kpi-btn">Export to Excel</button>' +
+      '<button id="kpi-settings-btn" class="kpi-btn">Settings</button>';
     card.parentNode.insertBefore(bar, card);
     panelEl = document.createElement('aside');
     panelEl.className = 'kpi-panel';
     panelEl.hidden = true;
     document.body.appendChild(panelEl);
+    document.getElementById('kpi-export-btn').addEventListener('click', exportXlsx);
     document.getElementById('kpi-settings-btn').addEventListener('click', () => {
       panelEl.hidden = !panelEl.hidden;
       if (!panelEl.hidden) renderPanel();
@@ -439,6 +484,184 @@
     panelEl.addEventListener('input', onEdit);
     panelEl.addEventListener('change', onEdit);
     panelEl.addEventListener('click', onClick);
+  }
+
+  // ---------- Excel export (minimal .xlsx writer, no external library) ----------
+  const CRC_TABLE = (function () {
+    const t = [];
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c >>> 0;
+    }
+    return t;
+  }());
+
+  function crc32(bytes) {
+    let crc = -1;
+    for (let i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
+    return (crc ^ -1) >>> 0;
+  }
+
+  function zipStore(files) {
+    const enc = new TextEncoder();
+    const u16 = (v) => [v & 255, (v >> 8) & 255];
+    const u32 = (v) => [v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >>> 24) & 255];
+    const parts = [];
+    const central = [];
+    let offset = 0;
+    files.forEach((f) => {
+      const name = enc.encode(f.name);
+      const data = enc.encode(f.text);
+      const crc = crc32(data);
+      const common = [].concat(u16(20), u16(0x0800), u16(0), u16(0), u16(0x21), u32(crc), u32(data.length), u32(data.length), u16(name.length), u16(0));
+      const local = new Uint8Array([0x50, 0x4b, 3, 4].concat(common));
+      parts.push(local, name, data);
+      central.push({ name: name, common: common, offset: offset });
+      offset += local.length + name.length + data.length;
+    });
+    const cdStart = offset;
+    let cdSize = 0;
+    central.forEach((c) => {
+      // central header = sig, version made by, then the shared fields (version needed ... extra len), then comment/disk/attrs/offset
+      const hdr = new Uint8Array([0x50, 0x4b, 1, 2].concat(u16(20), c.common, u16(0), u16(0), u16(0), u32(0), u32(c.offset)));
+      parts.push(hdr, c.name);
+      cdSize += hdr.length + c.name.length;
+    });
+    const eocd = new Uint8Array([0x50, 0x4b, 5, 6].concat(u16(0), u16(0), u16(files.length), u16(files.length), u32(cdSize), u32(cdStart), u16(0)));
+    parts.push(eocd);
+    return new Blob(parts, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  }
+
+  function xmlEsc(s) {
+    return String(s == null ? '' : s)
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function colLetter(i) {
+    let s = '';
+    for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
+    return s;
+  }
+
+  function cssToArgb(css) {
+    const m = /rgb\((\d+),(\d+),(\d+)\)/.exec(css || '');
+    if (!m) return null;
+    return 'FF' + [m[1], m[2], m[3]].map((x) => ('0' + Number(x).toString(16)).slice(-2)).join('').toUpperCase();
+  }
+
+  function buildXlsx(table) {
+    const styles = computeStyles(table, cfg.rules);
+    const fills = [];            // argb strings, index + 3 in the fills list
+    const xfs = [];              // {numFmt, fill, font}
+    const xfIndex = {};
+    // fonts: 0 normal, 1 bold, 2 white, 3 bold white
+    xfs.push({ numFmt: 0, fill: 0, font: 0 });            // 0 default
+    xfs.push({ numFmt: 0, fill: 2, font: 1 });            // 1 header
+    // index space: xfs[0] default, xfs[1] header, then dynamic ones appended by xfId()
+    function xfId(numFmt, fillArgb, white, bold) {
+      const before = xfs.length;
+      let fillId = 0;
+      if (fillArgb) {
+        let k = fills.indexOf(fillArgb);
+        if (k < 0) { fills.push(fillArgb); k = fills.length - 1; }
+        fillId = k + 3;
+      }
+      const fontId = (bold ? 1 : 0) + (white ? 2 : 0);
+      const key = numFmt + '|' + fillId + '|' + fontId;
+      if (!(key in xfIndex)) { xfs.push({ numFmt: numFmt, fill: fillId, font: fontId }); xfIndex[key] = before; }
+      return xfIndex[key];
+    }
+
+    // number format per measure column: percent, whole numbers, or two decimals
+    const colFmt = table.headers.map((_, c) => {
+      if (!table.isMeasure[c]) return 0;
+      const nums = table.rows.filter((r, i) => !table.isTotal[i] && r[c].n != null);
+      if (!nums.length) return 0;
+      if (nums.some((r) => r[c].t.indexOf('%') >= 0)) return 10;
+      return nums.every((r) => Number.isInteger(r[c].n)) ? 3 : 4;
+    });
+
+    const widths = table.headers.map((h) => headerLabel(h).length);
+    const rowsXml = [];
+    const headCells = table.headers.map((h, c) =>
+      '<c r="' + colLetter(c) + '1" s="1" t="inlineStr"><is><t xml:space="preserve">' + xmlEsc(headerLabel(h)) + '</t></is></c>').join('');
+    rowsXml.push('<row r="1">' + headCells + '</row>');
+
+    table.rows.forEach((row, r) => {
+      const cells = row.map((cell, c) => {
+        widths[c] = Math.max(widths[c], cell.t.length);
+        const st = styles[r][c];
+        const s = xfId(table.isMeasure[c] && cell.n != null ? colFmt[c] : 0,
+          st ? cssToArgb(st.bg) : null, !!(st && st.fg === '#ffffff'), table.isTotal[r]);
+        const ref = colLetter(c) + (r + 2);
+        if (table.isMeasure[c] && cell.n != null) return '<c r="' + ref + '" s="' + s + '"><v>' + cell.n + '</v></c>';
+        if (cell.t === '') return '<c r="' + ref + '" s="' + s + '"/>';
+        return '<c r="' + ref + '" s="' + s + '" t="inlineStr"><is><t xml:space="preserve">' + xmlEsc(cell.t) + '</t></is></c>';
+      }).join('');
+      rowsXml.push('<row r="' + (r + 2) + '">' + cells + '</row>');
+    });
+
+    const cols = widths.map((w, i) =>
+      '<col min="' + (i + 1) + '" max="' + (i + 1) + '" width="' + Math.min(40, Math.max(10, w + 2)) + '" customWidth="1"/>').join('');
+    const sheet = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+      '<cols>' + cols + '</cols><sheetData>' + rowsXml.join('') + '</sheetData></worksheet>';
+
+    const fillsXml = '<fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FFF1EEF9"/><bgColor indexed="64"/></patternFill></fill>' +
+      fills.map((a) => '<fill><patternFill patternType="solid"><fgColor rgb="' + a + '"/><bgColor indexed="64"/></patternFill></fill>').join('');
+    const xfsXml = xfs.map((x) => '<xf numFmtId="' + x.numFmt + '" fontId="' + x.font + '" fillId="' + x.fill + '" borderId="0" xfId="0"' +
+      (x.numFmt ? ' applyNumberFormat="1"' : '') + (x.fill ? ' applyFill="1"' : '') + (x.font ? ' applyFont="1"' : '') + '/>').join('');
+    const stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<fonts count="4"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font>' +
+      '<font><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>' +
+      '<fills count="' + (3 + fills.length) + '">' + fillsXml + '</fills>' +
+      '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      '<cellXfs count="' + xfs.length + '">' + xfsXml + '</cellXfs>' +
+      '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+
+    const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+    return zipStore([
+      { name: '[Content_Types].xml', text: head + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>' },
+      { name: '_rels/.rels', text: head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>' },
+      { name: 'xl/workbook.xml', text: head + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="KPI Table" sheetId="1" r:id="rId1"/></sheets></workbook>' },
+      { name: 'xl/_rels/workbook.xml.rels', text: head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>' },
+      { name: 'xl/styles.xml', text: stylesXml },
+      { name: 'xl/worksheets/sheet1.xml', text: sheet }
+    ]);
+  }
+
+  function exportXlsx() {
+    if (!lastTable) { setStatus('Nothing to export yet'); return; }
+    try {
+      const blob = buildXlsx(lastTable);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'KPI_table_' + new Date().toISOString().slice(0, 10) + '.xlsx';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1500);
+      const keep = lastStatus;
+      setStatus('Exported ' + lastTable.rows.length + ' rows');
+      setTimeout(() => { if (lastStatus.indexOf('Exported') === 0) setStatus(keep); }, 3000);
+    } catch (err) {
+      console.error(err);
+      setStatus('Export failed: ' + (err && err.message ? err.message : err));
+    }
   }
 
   // ---------- Tableau wiring ----------
@@ -479,6 +702,8 @@
   }
 
   async function start() {
+    statusEl = document.getElementById('status');
+    wrapEl = document.getElementById('table-wrap');
     try {
       buildChrome();
       if (!window.tableau || !tableau.extensions) {
@@ -498,5 +723,5 @@
     }
   }
 
-  window.addEventListener('load', start);
+  if (document.readyState === 'complete') start(); else window.addEventListener('load', start);
 }());
