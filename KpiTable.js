@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const VERSION = 'v10';
+  const VERSION = 'v11';
   const DATE_PARTS = ['YEAR', 'QUARTER', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND'];
   const TEXT_TYPES = ['string', 'bool', 'date', 'date-time'];
   const LS_KEY = 'kpitable.cfg';
@@ -16,7 +16,7 @@
   let params = [];           // worksheet parameters
   let paramsNote = '';       // why params are empty, if they are
   let lastRaw = null;        // raw data from Tableau, kept so order changes can be re-applied
-  let cfg = { rules: [], headerParams: {}, colFormats: {}, colOrder: [], relevant: [], colDims: [] };
+  let cfg = { rules: [], headerParams: {}, colFormats: {}, colOrder: [], relevant: [], colDims: [], rowDims: [], rowSort: '' };
   let editHeader = null;     // dynamic column whose parameter list is open in Settings
   let saveMsg = '';
   let saveTimer = null;
@@ -181,15 +181,54 @@
     return keyed.map((x) => x.g);
   }
 
+  // Which dimensions go across the top. An explicit choice in Settings wins. Without one, a single
+  // date-part dimension (MONTH(...), YEAR(...), "Calendar Month") goes to columns when at least one
+  // other dimension stays in rows - the usual crosstab layout.
+  const DATE_DIM_RX = /^(year|quarter|month|week|day|hour|minute|second)\(|^(calendar\s+)?(month|quarter|year|week|date)$/i;
+  function effectiveColDims(flat) {
+    if (cfg.colDims.length) return cfg.colDims;
+    const dims = flat.headers.filter((_, i) => !flat.isMeasure[i]);
+    const dateLike = dims.filter((h) => DATE_DIM_RX.test(h) && cfg.rowDims.indexOf(h) < 0);
+    return dateLike.length === 1 && dims.length > 1 ? dateLike : [];
+  }
+
+  // Row order: 'asc' / 'desc' sort by the row dimensions left to right (totals last); 'sent' keeps
+  // Tableau's order. Default is A-Z when the table is pivoted and Tableau's order otherwise.
+  function compareLabels(a, b) {
+    const ka = partKey(a);
+    const kb = partKey(b);
+    if (ka != null && kb != null && ka !== kb) return ka - kb;
+    return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+  }
+
+  function sortRows(table, mode) {
+    if (mode === 'sent') return table;
+    markTotals(table);
+    const dimIdx = table.headers.map((_, i) => i).filter((i) => !table.isMeasure[i]);
+    const dir = mode === 'desc' ? -1 : 1;
+    const items = table.rows.map((row, i) => ({ row: row, i: i, tot: table.isTotal[i] ? 1 : 0 }));
+    items.sort((x, y) => {
+      if (x.tot !== y.tot) return x.tot - y.tot;
+      for (let k = 0; k < dimIdx.length; k++) {
+        const c = compareLabels(x.row[dimIdx[k]].t, y.row[dimIdx[k]].t);
+        if (c) return c * dir;
+      }
+      return x.i - y.i;
+    });
+    table.rows = items.map((x) => x.row);
+    return markTotals(table);
+  }
+
   // groups[c]: the column-header value a column sits under ('' for row columns).
   // measureOf[c]: the measure (or row dimension) behind column c, used for formats, rules and titles.
   function applyPivot(flat) {
-    const colNames = cfg.colDims.filter((h) => {
+    const colNames = effectiveColDims(flat).filter((h) => {
       const i = flat.headers.indexOf(h);
       return i >= 0 && !flat.isMeasure[i];
     });
     if (!colNames.length) {
-      return Object.assign({}, flat, { groups: flat.headers.map(() => ''), measureOf: flat.headers.slice() });
+      const plain = Object.assign({}, flat, { rows: flat.rows.slice(), groups: flat.headers.map(() => ''), measureOf: flat.headers.slice() });
+      return sortRows(plain, cfg.rowSort || 'sent');
     }
     const all = flat.headers.map((_, i) => i);
     const colIdx = all.filter((i) => colNames.indexOf(flat.headers[i]) >= 0);
@@ -221,7 +260,7 @@
     }));
     table.rows = Array.from(rowsMap.values()).map((r) =>
       r.dims.concat(groups.reduce((acc, g) => acc.concat(measIdx.map((m) => r.cells[g + '\u0001' + m] || textCell(''))), [])));
-    return markTotals(table);
+    return sortRows(markTotals(table), cfg.rowSort || 'asc');
   }
 
   function measureCount(table) {
@@ -402,21 +441,37 @@
     return rel.length ? rel : params;
   }
 
-  function autoParam(name) {
-    if (!isDynamicName(name) || !params.length) return null;
-    const taken = Object.keys(cfg.headerParams).filter((k) => k !== name).map((k) => cfg.headerParams[k]);
+  // Automatic column -> parameter assignment for every "Dynamic" column on this sheet that has no
+  // explicit choice: first by shared words, then - only if exactly one column and one parameter
+  // are left over - by elimination. A parameter is never given to two columns.
+  function autoMap() {
+    const map = {};
+    if (!lastFlat || !params.length) return map;
+    const cols = lastFlat.headers.filter((h) => isDynamicName(h) && !cfg.headerParams[h]);
+    const taken = Object.keys(cfg.headerParams).map((k) => cfg.headerParams[k]).filter((x) => x && x !== '__none');
     const pool = sheetParams().filter((p) => taken.indexOf(p.name) < 0);
-    const cw = words(name);
-    let best = null;
-    let bestScore = 0;
-    let tie = false;
-    pool.forEach((p) => {
-      const pw = words(p.name);
-      const score = cw.filter((w) => pw.indexOf(w) >= 0).length;
-      if (score > bestScore) { best = p; bestScore = score; tie = false; } else if (score > 0 && score === bestScore) tie = true;
+    const used = {};
+    cols.forEach((h) => {
+      const cw = words(h);
+      let best = null;
+      let bestScore = 0;
+      let tie = false;
+      pool.forEach((p) => {
+        if (used[p.name]) return;
+        const pw = words(p.name);
+        const score = cw.filter((w) => pw.indexOf(w) >= 0).length;
+        if (score > bestScore) { best = p; bestScore = score; tie = false; } else if (score > 0 && score === bestScore) tie = true;
+      });
+      if (best && !tie) { map[h] = best; used[best.name] = true; }
     });
-    if (best && !tie) return best;
-    return pool.length === 1 ? pool[0] : null;
+    const restCols = cols.filter((h) => !map[h]);
+    const restPool = pool.filter((p) => !used[p.name]);
+    if (restCols.length === 1 && restPool.length === 1) map[restCols[0]] = restPool[0];
+    return map;
+  }
+
+  function autoParam(name) {
+    return isDynamicName(name) ? (autoMap()[name] || null) : null;
   }
 
   function paramFor(name) {
@@ -501,7 +556,9 @@
           colFormats: o.colFormats || {},
           colOrder: Array.isArray(o.colOrder) ? o.colOrder : [],
           relevant: Array.isArray(o.relevant) ? o.relevant : [],
-          colDims: Array.isArray(o.colDims) ? o.colDims : []
+          colDims: Array.isArray(o.colDims) ? o.colDims : [],
+          rowDims: Array.isArray(o.rowDims) ? o.rowDims : [],
+          rowSort: o.rowSort || ''
         };
       } catch (e) { /* ignore bad json */ }
     }
@@ -590,7 +647,7 @@
       const hq = escapeHtml(h);
       let fmt = '';
       if (!lastFlat.isMeasure[i]) {
-        const onCols = cfg.colDims.indexOf(h) >= 0;
+        const onCols = effectiveColDims(lastFlat).indexOf(h) >= 0;
         fmt = '<div class="kpi-row"><label>Show in <select data-col="' + hq + '" data-field="axis">' +
           opt('rows', 'Rows', !onCols) + opt('columns', 'Columns', onCols) + '</select></label></div>';
       } else {
@@ -647,6 +704,9 @@
     panelEl.innerHTML =
       '<div class="kpi-panel-head"><strong>Settings</strong><button class="kpi-x" data-action="close" title="Close">×</button></div>' +
       '<h3>Columns: order and number format</h3>' +
+      '<div class="kpi-row"><label>Row order <select data-sort="1">' +
+      opt('', 'Automatic', !cfg.rowSort) + opt('asc', 'A → Z', cfg.rowSort === 'asc') + opt('desc', 'Z → A', cfg.rowSort === 'desc') +
+      opt('sent', 'As Tableau sends it', cfg.rowSort === 'sent') + '</select></label></div>' +
       '<div class="kpi-hint">▲▼ move a column left/right. Choose a format per measure to override Tableau\'s text. ' +
       'Percent multiplies by 100; if your value is already 12.3 for 12.3%, use Number with suffix %.</div>' + colsHtml +
       (cfg.colOrder.length ? '<button class="kpi-link" data-action="reset-order">Reset column order</button>' : '') +
@@ -666,6 +726,12 @@
   function onEdit(e) {
     const t = e.target;
     if (!t || !t.dataset) return;
+    if (t.dataset.sort !== undefined) {
+      cfg.rowSort = t.value;
+      if (lastFlat) lastTable = applyPivot(lastFlat);
+      applyAndSave(false);
+      return;
+    }
     if (t.dataset.hp !== undefined) {
       if (t.value) cfg.headerParams[t.dataset.hp] = t.value;
       editHeader = null;
@@ -676,9 +742,14 @@
       const h = t.dataset.col;
       const f = t.dataset.field;
       if (f === 'axis') {
-        const k = cfg.colDims.indexOf(h);
-        if (t.value === 'columns' && k < 0) cfg.colDims.push(h);
-        if (t.value === 'rows' && k >= 0) cfg.colDims.splice(k, 1);
+        // start from what is currently shown, so choosing one dimension keeps the others as they were
+        const eff = effectiveColDims(lastFlat).slice();
+        const k = eff.indexOf(h);
+        if (t.value === 'columns' && k < 0) eff.push(h);
+        if (t.value === 'rows' && k >= 0) eff.splice(k, 1);
+        cfg.colDims = eff;
+        cfg.rowDims = cfg.rowDims.filter((x) => x !== h);
+        if (t.value === 'rows') cfg.rowDims.push(h);
         lastTable = applyPivot(lastFlat);
         applyAndSave(true);
         return;
