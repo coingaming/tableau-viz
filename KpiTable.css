@@ -77,3 +77,5 @@ footer { padding: 9px 3px 0; color: #9995a5; font-size: 9px; }
 .kpi-aff { width: 64px; font: inherit; font-size: 11px; padding: 4px 6px; border: 1px solid #d7d0e8; border-radius: 5px; background: #fff; color: var(--ink); }
 .kpi-row label { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--ink); }
 .kpi-fixed { color: var(--purple-dark); font-weight: 600; font-size: 11px; }
+thead th.kpi-group { text-align: center; border-bottom: 1px solid #dcd8e7; border-left: 1px solid #e8e6ee; }
+thead th.kpi-h2 { top: 34px; }
