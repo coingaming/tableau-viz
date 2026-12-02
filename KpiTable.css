@@ -76,3 +76,4 @@ footer { padding: 9px 3px 0; color: #9995a5; font-size: 9px; }
 .kpi-hint { color: var(--muted); font-size: 10px; margin: 4px 0; }
 .kpi-aff { width: 64px; font: inherit; font-size: 11px; padding: 4px 6px; border: 1px solid #d7d0e8; border-radius: 5px; background: #fff; color: var(--ink); }
 .kpi-row label { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--ink); }
+.kpi-fixed { color: var(--purple-dark); font-weight: 600; font-size: 11px; }
