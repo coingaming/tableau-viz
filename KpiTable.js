@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const VERSION = 'v7';
+  const VERSION = 'v8';
   const DATE_PARTS = ['YEAR', 'QUARTER', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND'];
   const TEXT_TYPES = ['string', 'bool', 'date', 'date-time'];
   const LS_KEY = 'kpitable.cfg';
@@ -14,7 +14,8 @@
   let lastTable = null;      // normalized table currently on screen
   let params = [];           // worksheet parameters
   let paramsNote = '';       // why params are empty, if they are
-  let cfg = { rules: [], headerParams: {} };
+  let lastRaw = null;        // raw data from Tableau, kept so order changes can be re-applied
+  let cfg = { rules: [], headerParams: {}, colFormats: {}, colOrder: [] };
   let saveMsg = '';
   let saveTimer = null;
   let panelEl = null;
@@ -221,6 +222,69 @@
     return styles;
   }
 
+  // ---------- number formats and column order (saved in settings) ----------
+  const FMT_DEFAULT = { type: 'auto', decimals: 2, thousands: true, prefix: '', suffix: '' };
+
+  // Formats the raw number per the column's saved format; null means "use Tableau's own text".
+  function formatNumber(n, spec) {
+    if (!spec || spec.type === 'auto' || n == null) return null;
+    const d = Math.max(0, Math.min(6, Number(spec.decimals) || 0));
+    const nf = (v) => new Intl.NumberFormat('en-US', {
+      minimumFractionDigits: d, maximumFractionDigits: d, useGrouping: !!spec.thousands
+    }).format(v);
+    let body;
+    if (spec.type === 'percent') {
+      body = nf(Math.abs(n) * 100) + '%';
+    } else if (spec.type === 'compact') {
+      const a = Math.abs(n);
+      const unit = [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']].find((u) => a >= u[0]);
+      body = unit ? nf(a / unit[0]) + unit[1] : nf(a);
+    } else {
+      body = nf(Math.abs(n));
+    }
+    const neg = n < 0 && /[1-9]/.test(body) ? '-' : '';
+    return neg + (spec.prefix || '') + body + (spec.suffix || '');
+  }
+
+  function displayText(cell, header) {
+    const f = cell.n != null ? formatNumber(cell.n, cfg.colFormats[header]) : null;
+    return f == null ? cell.t : f;
+  }
+
+  // Puts saved columns first, in saved order; any column not in the saved list keeps its place after them.
+  function reorderTable(table, order) {
+    if (!order || !order.length) return;
+    const cur = table.headers;
+    const idx = [];
+    order.forEach((h) => {
+      const i = cur.indexOf(h);
+      if (i >= 0 && idx.indexOf(i) < 0) idx.push(i);
+    });
+    cur.forEach((_, i) => { if (idx.indexOf(i) < 0) idx.push(i); });
+    table.headers = idx.map((i) => cur[i]);
+    table.isMeasure = idx.map((i) => table.isMeasure[i]);
+    table.rows = table.rows.map((row) => idx.map((i) => row[i]));
+  }
+
+  function moveColumn(h, dir) {
+    if (!lastTable) return;
+    const cur = lastTable.headers.slice();
+    const i = cur.indexOf(h);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= cur.length) return;
+    cur.splice(i, 1);
+    cur.splice(j, 0, h);
+    cfg.colOrder = cur;
+    reorderTable(lastTable, cur);
+  }
+
+  function rebuildTable() {
+    if (!lastRaw) return;
+    lastTable = normalize(lastRaw.columns, lastRaw.rows, lastRaw.specFields);
+    reorderTable(lastTable, cfg.colOrder);
+    drawTable();
+  }
+
   // ---------- header labels from parameters ----------
   // Columns whose name contains "Dynamic" (e.g. "Dynamic Dimension") take the title from
   // the parameter whose name shares the most words with the column name.
@@ -272,7 +336,7 @@
       const cells = row.map((cell, c) => {
         const s = styles[r][c];
         const style = s ? ' style="background:' + s.bg + ';color:' + s.fg + '"' : '';
-        return '<td' + style + '>' + escapeHtml(cell.t) + '</td>';
+        return '<td' + style + '>' + escapeHtml(displayText(cell, t.headers[c])) + '</td>';
       }).join('');
       return '<tr class="' + (t.isTotal[r] ? 'total-row' : '') + '">' + cells + '</tr>';
     }).join('');
@@ -288,8 +352,8 @@
       setStatus('Waiting for fields');
       return;
     }
-    lastTable = normalize(columns, dataTable.data || [], specFields);
-    drawTable();
+    lastRaw = { columns: columns, rows: dataTable.data || [], specFields: specFields };
+    rebuildTable();
     if (panelEl && !panelEl.hidden) renderPanel();
   }
 
@@ -301,7 +365,12 @@
     if (raw) {
       try {
         const o = JSON.parse(raw);
-        cfg = { rules: Array.isArray(o.rules) ? o.rules : [], headerParams: o.headerParams || {} };
+        cfg = {
+          rules: Array.isArray(o.rules) ? o.rules : [],
+          headerParams: o.headerParams || {},
+          colFormats: o.colFormats || {},
+          colOrder: Array.isArray(o.colOrder) ? o.colOrder : []
+        };
       } catch (e) { /* ignore bad json */ }
     }
   }
@@ -385,6 +454,26 @@
     const headers = lastTable ? lastTable.headers : [];
     const measures = lastTable ? headers.filter((_, i) => lastTable.isMeasure[i]) : [];
 
+    const colsHtml = headers.map((h, i) => {
+      const hq = escapeHtml(h);
+      let fmt = '';
+      if (lastTable.isMeasure[i]) {
+        const sp = Object.assign({}, FMT_DEFAULT, cfg.colFormats[h]);
+        const cf = (field) => 'data-col="' + hq + '" data-field="' + field + '"';
+        fmt = '<div class="kpi-row"><select ' + cf('type') + '>' +
+          opt('auto', 'Format: as Tableau sends it', sp.type === 'auto') + opt('number', 'Number', sp.type === 'number') +
+          opt('percent', 'Percent (0.12 shows 12%)', sp.type === 'percent') + opt('compact', 'Compact (1.2K, 3.4M)', sp.type === 'compact') +
+          '</select>' + (sp.type === 'auto' ? '' :
+            '<select ' + cf('decimals') + '>' + [0, 1, 2, 3, 4, 5, 6].map((d) => opt(String(d), d + ' decimals', Number(sp.decimals) === d)).join('') + '</select>' +
+            '<label><input type="checkbox" ' + cf('thousands') + (sp.thousands ? ' checked' : '') + '> 1,000s</label>' +
+            '<input type="text" class="kpi-aff" placeholder="prefix" ' + cf('prefix') + ' value="' + escapeHtml(sp.prefix) + '">' +
+            '<input type="text" class="kpi-aff" placeholder="suffix" ' + cf('suffix') + ' value="' + escapeHtml(sp.suffix) + '">') + '</div>';
+      }
+      return '<div class="kpi-rule"><div class="kpi-row"><span class="kpi-col" title="' + hq + '">' + escapeHtml(headerLabel(h)) + '</span>' +
+        '<button class="kpi-x" data-action="col-up" data-col="' + hq + '" title="Move left">▲</button>' +
+        '<button class="kpi-x" data-action="col-down" data-col="' + hq + '" title="Move right">▼</button></div>' + fmt + '</div>';
+    }).join('');
+
     const rules = cfg.rules.length
       ? cfg.rules.map((r) => ruleHtml(r, measures)).join('')
       : '<div class="kpi-hint">No rules yet. With no rules every value uses the same text color.</div>';
@@ -410,6 +499,10 @@
 
     panelEl.innerHTML =
       '<div class="kpi-panel-head"><strong>Settings</strong><button class="kpi-x" data-action="close" title="Close">×</button></div>' +
+      '<h3>Columns: order and number format</h3>' +
+      '<div class="kpi-hint">▲▼ move a column left/right. Choose a format per measure to override Tableau\'s text. ' +
+      'Percent multiplies by 100; if your value is already 12.3 for 12.3%, use Number with suffix %.</div>' + colsHtml +
+      (cfg.colOrder.length ? '<button class="kpi-link" data-action="reset-order">Reset column order</button>' : '') +
       '<h3>Conditional formatting</h3>' + rules +
       '<button class="kpi-link" data-action="add-rule">+ Add rule</button>' +
       '<h3>Dynamic column titles</h3>' +
@@ -429,6 +522,15 @@
     if (t.dataset.hp !== undefined) {
       if (t.value) cfg.headerParams[t.dataset.hp] = t.value; else delete cfg.headerParams[t.dataset.hp];
       applyAndSave(false);
+      return;
+    }
+    if (t.dataset.col !== undefined && t.dataset.field) {
+      const h = t.dataset.col;
+      const f = t.dataset.field;
+      const cur = Object.assign({}, FMT_DEFAULT, cfg.colFormats[h]);
+      cur[f] = t.type === 'checkbox' ? t.checked : (f === 'decimals' ? Number(t.value) : t.value);
+      if (cur.type === 'auto') delete cfg.colFormats[h]; else cfg.colFormats[h] = cur;
+      applyAndSave(f === 'type');
       return;
     }
     if (!t.dataset.rule) return;
@@ -456,6 +558,8 @@
     if (!t) return;
     const act = t.dataset.action;
     if (act === 'close') { panelEl.hidden = true; return; }
+    if (act === 'col-up' || act === 'col-down') { moveColumn(t.dataset.col, act === 'col-up' ? -1 : 1); applyAndSave(true); return; }
+    if (act === 'reset-order') { cfg.colOrder = []; rebuildTable(); renderPanel(); saveCfg(); return; }
     if (act === 'add-rule') { cfg.rules.push(defaultRule('topbottom')); applyAndSave(true); return; }
     const idx = cfg.rules.findIndex((r) => r.id === t.dataset.rule);
     if (idx < 0) return;
@@ -553,6 +657,18 @@
 
   function buildXlsx(table) {
     const styles = computeStyles(table, cfg.rules);
+    const numFmts = [];          // custom number format codes, ids start at 164
+    function fmtId(code) {
+      let k = numFmts.indexOf(code);
+      if (k < 0) { numFmts.push(code); k = numFmts.length - 1; }
+      return 164 + k;
+    }
+    function excelCode(spec) {
+      const q = (x) => (x ? '"' + String(x).replace(/"/g, '""') + '"' : '');
+      const d = Math.max(0, Math.min(6, Number(spec.decimals) || 0));
+      const base = (spec.thousands ? '#,##0' : '0') + (d ? '.' + '0'.repeat(d) : '') + (spec.type === 'percent' ? '%' : '');
+      return q(spec.prefix) + base + q(spec.suffix);
+    }
     const fills = [];            // argb strings, index + 3 in the fills list
     const xfs = [];              // {numFmt, fill, font}
     const xfIndex = {};
@@ -575,8 +691,10 @@
     }
 
     // number format per measure column: percent, whole numbers, or two decimals
-    const colFmt = table.headers.map((_, c) => {
+    const colFmt = table.headers.map((h, c) => {
       if (!table.isMeasure[c]) return 0;
+      const spec = cfg.colFormats[h];
+      if (spec && spec.type !== 'auto') return fmtId(excelCode(spec));
       const nums = table.rows.filter((r, i) => !table.isTotal[i] && r[c].n != null);
       if (!nums.length) return 0;
       if (nums.some((r) => r[c].t.indexOf('%') >= 0)) return 10;
@@ -591,7 +709,7 @@
 
     table.rows.forEach((row, r) => {
       const cells = row.map((cell, c) => {
-        widths[c] = Math.max(widths[c], cell.t.length);
+        widths[c] = Math.max(widths[c], displayText(cell, table.headers[c]).length);
         const st = styles[r][c];
         const s = xfId(table.isMeasure[c] && cell.n != null ? colFmt[c] : 0,
           st ? cssToArgb(st.bg) : null, !!(st && st.fg === '#ffffff'), table.isTotal[r]);
@@ -617,6 +735,8 @@
       (x.numFmt ? ' applyNumberFormat="1"' : '') + (x.fill ? ' applyFill="1"' : '') + (x.font ? ' applyFont="1"' : '') + '/>').join('');
     const stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
       '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      (numFmts.length ? '<numFmts count="' + numFmts.length + '">' +
+        numFmts.map((code, k) => '<numFmt numFmtId="' + (164 + k) + '" formatCode="' + xmlEsc(code) + '"/>').join('') + '</numFmts>' : '') +
       '<fonts count="4"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font>' +
       '<font><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>' +
       '<fills count="' + (3 + fills.length) + '">' + fillsXml + '</fills>' +
