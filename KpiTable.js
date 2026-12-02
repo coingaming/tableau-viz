@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const VERSION = 'v9';
+  const VERSION = 'v10';
   const DATE_PARTS = ['YEAR', 'QUARTER', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND'];
   const TEXT_TYPES = ['string', 'bool', 'date', 'date-time'];
   const LS_KEY = 'kpitable.cfg';
@@ -11,11 +11,12 @@
   let wrapEl = null;
   let lastStatus = '';
 
-  let lastTable = null;      // normalized table currently on screen
+  let lastFlat = null;       // one column per field (dimensions + measures), before any pivot
+  let lastTable = null;      // what is on screen: lastFlat, or lastFlat pivoted by the Columns choice
   let params = [];           // worksheet parameters
   let paramsNote = '';       // why params are empty, if they are
   let lastRaw = null;        // raw data from Tableau, kept so order changes can be re-applied
-  let cfg = { rules: [], headerParams: {}, colFormats: {}, colOrder: [], relevant: [] };
+  let cfg = { rules: [], headerParams: {}, colFormats: {}, colOrder: [], relevant: [], colDims: [] };
   let editHeader = null;     // dynamic column whose parameter list is open in Settings
   let saveMsg = '';
   let saveTimer = null;
@@ -134,11 +135,107 @@
       };
     }
 
+    return markTotals(table);
+  }
+
+  function markTotals(table) {
     table.isTotal = table.rows.map((row) => {
       const label = row.filter((_, i) => !table.isMeasure[i]).map((c) => c.t).join(' ');
       return /(^|\s)(grand\s+total|total)(\s|$)/i.test(label);
     });
     return table;
+  }
+
+  // ---------- pivot: dimensions chosen as "Columns" become column headers ----------
+  const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const MONTH_RX = /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?(?:[\s\-'\/,]*(\d{2,4}))?$/i;
+
+  // Sort key for one header value (month names, quarters, numbers, dates); null if not recognizable.
+  function partKey(text) {
+    const str = String(text).trim();
+    let m = MONTH_RX.exec(str);
+    if (m) {
+      let y = m[2] ? Number(m[2]) : 0;
+      if (y && y < 100) y += 2000;
+      return y * 12 + MONTHS.indexOf(m[1].toLowerCase());
+    }
+    m = /^(?:(\d{4})[\s\-]*)?q([1-4])(?:[\s\-]*(\d{4}))?$/i.exec(str);
+    if (m) return Number(m[1] || m[3] || 0) * 4 + Number(m[2]);
+    if (/^-?\d+(\.\d+)?$/.test(str)) return Number(str);
+    const d = Date.parse(str);
+    return !Number.isNaN(d) && /\d/.test(str) ? d : null;
+  }
+
+  // Keeps Tableau's order unless every header is a recognizable month/quarter/number/date;
+  // a "Total" header always goes last.
+  function sortGroups(groups) {
+    const keyed = groups.map((g, i) => ({
+      g: g, i: i, k: g.split(' · ').map(partKey), tot: /(^|\s)total(\s|$)/i.test(g) ? 1 : 0
+    }));
+    const sortable = keyed.filter((x) => !x.tot).every((x) => x.k.every((v) => v != null));
+    const cmp = (a, b) => {
+      for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) return a[j] - b[j];
+      return 0;
+    };
+    keyed.sort((a, b) => (a.tot - b.tot) || (sortable && !a.tot ? cmp(a.k, b.k) : 0) || (a.i - b.i));
+    return keyed.map((x) => x.g);
+  }
+
+  // groups[c]: the column-header value a column sits under ('' for row columns).
+  // measureOf[c]: the measure (or row dimension) behind column c, used for formats, rules and titles.
+  function applyPivot(flat) {
+    const colNames = cfg.colDims.filter((h) => {
+      const i = flat.headers.indexOf(h);
+      return i >= 0 && !flat.isMeasure[i];
+    });
+    if (!colNames.length) {
+      return Object.assign({}, flat, { groups: flat.headers.map(() => ''), measureOf: flat.headers.slice() });
+    }
+    const all = flat.headers.map((_, i) => i);
+    const colIdx = all.filter((i) => colNames.indexOf(flat.headers[i]) >= 0);
+    const rowIdx = all.filter((i) => !flat.isMeasure[i] && colNames.indexOf(flat.headers[i]) < 0);
+    const measIdx = all.filter((i) => flat.isMeasure[i]);
+
+    const rowsMap = new Map();
+    let groups = [];
+    const seen = {};
+    flat.rows.forEach((row) => {
+      const rkey = JSON.stringify(rowIdx.map((i) => row[i].t));
+      let r = rowsMap.get(rkey);
+      if (!r) { r = { dims: rowIdx.map((i) => row[i]), cells: {} }; rowsMap.set(rkey, r); }
+      const g = colIdx.map((i) => row[i].t).join(' · ');
+      if (!seen[g]) { seen[g] = true; groups.push(g); }
+      measIdx.forEach((m) => {
+        const k = g + '\u0001' + m;
+        if (!(k in r.cells)) r.cells[k] = row[m];
+      });
+    });
+    groups = sortGroups(groups);
+
+    const table = { headers: [], isMeasure: [], groups: [], measureOf: [], rows: [] };
+    rowIdx.forEach((i) => {
+      table.headers.push(flat.headers[i]); table.isMeasure.push(false); table.groups.push(''); table.measureOf.push(flat.headers[i]);
+    });
+    groups.forEach((g) => measIdx.forEach((m) => {
+      table.headers.push(g + ' · ' + flat.headers[m]); table.isMeasure.push(true); table.groups.push(g); table.measureOf.push(flat.headers[m]);
+    }));
+    table.rows = Array.from(rowsMap.values()).map((r) =>
+      r.dims.concat(groups.reduce((acc, g) => acc.concat(measIdx.map((m) => r.cells[g + '\u0001' + m] || textCell(''))), [])));
+    return markTotals(table);
+  }
+
+  function measureCount(table) {
+    const seen = {};
+    table.measureOf.forEach((m, c) => { if (table.isMeasure[c]) seen[m] = true; });
+    return Object.keys(seen).length;
+  }
+
+  // One-line title for a column (used in the Excel header and single-row headers).
+  function colTitle(table, c) {
+    const g = table.groups[c];
+    const m = headerLabel(table.measureOf[c]);
+    if (!g) return m;
+    return measureCount(table) > 1 ? g + ' · ' + m : g;
   }
 
   // ---------- conditional formatting ----------
@@ -181,7 +278,7 @@
     const styles = table.rows.map(() => new Array(table.headers.length).fill(null));
     (rules || []).forEach((rule) => {
       table.headers.forEach((h, c) => {
-        if (!table.isMeasure[c] || !(rule.column === '*' || rule.column === h)) return;
+        if (!table.isMeasure[c] || !(rule.column === '*' || rule.column === table.measureOf[c])) return;
         const items = [];
         table.rows.forEach((row, r) => {
           if (table.isTotal[r]) return;
@@ -268,21 +365,22 @@
   }
 
   function moveColumn(h, dir) {
-    if (!lastTable) return;
-    const cur = lastTable.headers.slice();
+    if (!lastFlat) return;
+    const cur = lastFlat.headers.slice();
     const i = cur.indexOf(h);
     const j = i + dir;
     if (i < 0 || j < 0 || j >= cur.length) return;
     cur.splice(i, 1);
     cur.splice(j, 0, h);
     cfg.colOrder = cur;
-    reorderTable(lastTable, cur);
+    rebuildTable();
   }
 
   function rebuildTable() {
     if (!lastRaw) return;
-    lastTable = normalize(lastRaw.columns, lastRaw.rows, lastRaw.specFields);
-    reorderTable(lastTable, cfg.colOrder);
+    lastFlat = normalize(lastRaw.columns, lastRaw.rows, lastRaw.specFields);
+    reorderTable(lastFlat, cfg.colOrder);
+    lastTable = applyPivot(lastFlat);
     drawTable();
   }
 
@@ -341,16 +439,37 @@
     if (!lastTable) return;
     const t = lastTable;
     const styles = computeStyles(t, cfg.rules);
-    const head = t.headers.map((h) => '<th>' + escapeHtml(headerLabel(h)) + '</th>').join('');
+    const grouped = t.groups.some((g) => g);
+    let head;
+    if (grouped && measureCount(t) > 1) {
+      let top = '';
+      let sub = '';
+      let c = 0;
+      while (c < t.headers.length) {
+        if (!t.groups[c]) {
+          top += '<th rowspan="2">' + escapeHtml(headerLabel(t.measureOf[c])) + '</th>';
+          c++;
+        } else {
+          let n = 1;
+          while (c + n < t.headers.length && t.groups[c + n] === t.groups[c]) n++;
+          top += '<th class="kpi-group" colspan="' + n + '">' + escapeHtml(t.groups[c]) + '</th>';
+          for (let k = c; k < c + n; k++) sub += '<th class="kpi-h2">' + escapeHtml(headerLabel(t.measureOf[k])) + '</th>';
+          c += n;
+        }
+      }
+      head = '<tr>' + top + '</tr><tr>' + sub + '</tr>';
+    } else {
+      head = '<tr>' + t.headers.map((h, c) => '<th>' + escapeHtml(colTitle(t, c)) + '</th>').join('') + '</tr>';
+    }
     const body = t.rows.map((row, r) => {
       const cells = row.map((cell, c) => {
         const s = styles[r][c];
         const style = s ? ' style="background:' + s.bg + ';color:' + s.fg + '"' : '';
-        return '<td' + style + '>' + escapeHtml(displayText(cell, t.headers[c])) + '</td>';
+        return '<td' + style + '>' + escapeHtml(displayText(cell, t.measureOf[c])) + '</td>';
       }).join('');
       return '<tr class="' + (t.isTotal[r] ? 'total-row' : '') + '">' + cells + '</tr>';
     }).join('');
-    wrapEl.innerHTML = '<table><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table>';
+    wrapEl.innerHTML = '<table><thead>' + head + '</thead><tbody>' + body + '</tbody></table>';
     setStatus(VERSION + ' · ' + t.rows.length + ' rows · ' + t.headers.length + ' columns');
   }
 
@@ -358,6 +477,7 @@
     const columns = dataTable.columns || [];
     if (!columns.length) {
       lastTable = null;
+      lastFlat = null;
       wrapEl.innerHTML = '<div class="empty"><strong>No fields assigned</strong><span>Drag fields onto the Data tile in the Marks card.</span></div>';
       setStatus('Waiting for fields');
       return;
@@ -380,7 +500,8 @@
           headerParams: o.headerParams || {},
           colFormats: o.colFormats || {},
           colOrder: Array.isArray(o.colOrder) ? o.colOrder : [],
-          relevant: Array.isArray(o.relevant) ? o.relevant : []
+          relevant: Array.isArray(o.relevant) ? o.relevant : [],
+          colDims: Array.isArray(o.colDims) ? o.colDims : []
         };
       } catch (e) { /* ignore bad json */ }
     }
@@ -462,13 +583,17 @@
 
   function renderPanel() {
     if (!panelEl) return;
-    const headers = lastTable ? lastTable.headers : [];
-    const measures = lastTable ? headers.filter((_, i) => lastTable.isMeasure[i]) : [];
+    const headers = lastFlat ? lastFlat.headers : [];
+    const measures = lastFlat ? headers.filter((_, i) => lastFlat.isMeasure[i]) : [];
 
     const colsHtml = headers.map((h, i) => {
       const hq = escapeHtml(h);
       let fmt = '';
-      if (lastTable.isMeasure[i]) {
+      if (!lastFlat.isMeasure[i]) {
+        const onCols = cfg.colDims.indexOf(h) >= 0;
+        fmt = '<div class="kpi-row"><label>Show in <select data-col="' + hq + '" data-field="axis">' +
+          opt('rows', 'Rows', !onCols) + opt('columns', 'Columns', onCols) + '</select></label></div>';
+      } else {
         const sp = Object.assign({}, FMT_DEFAULT, cfg.colFormats[h]);
         const cf = (field) => 'data-col="' + hq + '" data-field="' + field + '"';
         fmt = '<div class="kpi-row"><select ' + cf('type') + '>' +
@@ -550,6 +675,14 @@
     if (t.dataset.col !== undefined && t.dataset.field) {
       const h = t.dataset.col;
       const f = t.dataset.field;
+      if (f === 'axis') {
+        const k = cfg.colDims.indexOf(h);
+        if (t.value === 'columns' && k < 0) cfg.colDims.push(h);
+        if (t.value === 'rows' && k >= 0) cfg.colDims.splice(k, 1);
+        lastTable = applyPivot(lastFlat);
+        applyAndSave(true);
+        return;
+      }
       const cur = Object.assign({}, FMT_DEFAULT, cfg.colFormats[h]);
       cur[f] = t.type === 'checkbox' ? t.checked : (f === 'decimals' ? Number(t.value) : t.value);
       if (cur.type === 'auto') delete cfg.colFormats[h]; else cfg.colFormats[h] = cur;
@@ -718,7 +851,7 @@
     // number format per measure column: percent, whole numbers, or two decimals
     const colFmt = table.headers.map((h, c) => {
       if (!table.isMeasure[c]) return 0;
-      const spec = cfg.colFormats[h];
+      const spec = cfg.colFormats[table.measureOf[c]];
       if (spec && spec.type !== 'auto') return fmtId(excelCode(spec));
       const nums = table.rows.filter((r, i) => !table.isTotal[i] && r[c].n != null);
       if (!nums.length) return 0;
@@ -726,15 +859,15 @@
       return nums.every((r) => Number.isInteger(r[c].n)) ? 3 : 4;
     });
 
-    const widths = table.headers.map((h) => headerLabel(h).length);
+    const widths = table.headers.map((h, c) => colTitle(table, c).length);
     const rowsXml = [];
     const headCells = table.headers.map((h, c) =>
-      '<c r="' + colLetter(c) + '1" s="1" t="inlineStr"><is><t xml:space="preserve">' + xmlEsc(headerLabel(h)) + '</t></is></c>').join('');
+      '<c r="' + colLetter(c) + '1" s="1" t="inlineStr"><is><t xml:space="preserve">' + xmlEsc(colTitle(table, c)) + '</t></is></c>').join('');
     rowsXml.push('<row r="1">' + headCells + '</row>');
 
     table.rows.forEach((row, r) => {
       const cells = row.map((cell, c) => {
-        widths[c] = Math.max(widths[c], displayText(cell, table.headers[c]).length);
+        widths[c] = Math.max(widths[c], displayText(cell, table.measureOf[c]).length);
         const st = styles[r][c];
         const s = xfId(table.isMeasure[c] && cell.n != null ? colFmt[c] : 0,
           st ? cssToArgb(st.bg) : null, !!(st && st.fg === '#ffffff'), table.isTotal[r]);
