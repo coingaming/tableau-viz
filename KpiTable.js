@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const VERSION = 'v8';
+  const VERSION = 'v9';
   const DATE_PARTS = ['YEAR', 'QUARTER', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND'];
   const TEXT_TYPES = ['string', 'bool', 'date', 'date-time'];
   const LS_KEY = 'kpitable.cfg';
@@ -15,7 +15,8 @@
   let params = [];           // worksheet parameters
   let paramsNote = '';       // why params are empty, if they are
   let lastRaw = null;        // raw data from Tableau, kept so order changes can be re-applied
-  let cfg = { rules: [], headerParams: {}, colFormats: {}, colOrder: [] };
+  let cfg = { rules: [], headerParams: {}, colFormats: {}, colOrder: [], relevant: [] };
+  let editHeader = null;     // dynamic column whose parameter list is open in Settings
   let saveMsg = '';
   let saveTimer = null;
   let panelEl = null;
@@ -296,19 +297,28 @@
   }
   function isDynamicName(name) { return /dynamic/i.test(name); }
 
+  // Parameters that matter for THIS sheet: the ones seen changing together with this sheet's data.
+  // Until one has been seen, every workbook parameter is a candidate.
+  function sheetParams() {
+    const rel = params.filter((p) => cfg.relevant.indexOf(p.name) >= 0);
+    return rel.length ? rel : params;
+  }
+
   function autoParam(name) {
     if (!isDynamicName(name) || !params.length) return null;
+    const taken = Object.keys(cfg.headerParams).filter((k) => k !== name).map((k) => cfg.headerParams[k]);
+    const pool = sheetParams().filter((p) => taken.indexOf(p.name) < 0);
     const cw = words(name);
     let best = null;
     let bestScore = 0;
     let tie = false;
-    params.forEach((p) => {
+    pool.forEach((p) => {
       const pw = words(p.name);
       const score = cw.filter((w) => pw.indexOf(w) >= 0).length;
       if (score > bestScore) { best = p; bestScore = score; tie = false; } else if (score > 0 && score === bestScore) tie = true;
     });
     if (best && !tie) return best;
-    return params.length === 1 ? params[0] : null;
+    return pool.length === 1 ? pool[0] : null;
   }
 
   function paramFor(name) {
@@ -369,7 +379,8 @@
           rules: Array.isArray(o.rules) ? o.rules : [],
           headerParams: o.headerParams || {},
           colFormats: o.colFormats || {},
-          colOrder: Array.isArray(o.colOrder) ? o.colOrder : []
+          colOrder: Array.isArray(o.colOrder) ? o.colOrder : [],
+          relevant: Array.isArray(o.relevant) ? o.relevant : []
         };
       } catch (e) { /* ignore bad json */ }
     }
@@ -478,7 +489,8 @@
       ? cfg.rules.map((r) => ruleHtml(r, measures)).join('')
       : '<div class="kpi-hint">No rules yet. With no rules every value uses the same text color.</div>';
 
-    // Only "Dynamic ..." columns (or ones you overrode earlier) are listed; the match is automatic.
+    // Only "Dynamic ..." columns (or ones set up earlier) are listed. A column that already has a
+    // parameter shows it as fixed text; the list opens only for an unmatched column or "change".
     const dynCols = headers.filter((h) => isDynamicName(h) || cfg.headerParams[h]);
     let hp;
     if (!params.length) {
@@ -487,14 +499,24 @@
       hp = '<div class="kpi-hint">No dynamic columns on this sheet. A column whose name contains "Dynamic" automatically shows the selected parameter value as its title.</div>';
     } else {
       hp = dynCols.map((h) => {
-        const auto = autoParam(h);
-        return '<div class="kpi-row"><span class="kpi-col">' + escapeHtml(h) + '</span>' +
-          '<select data-hp="' + escapeHtml(h) + '">' +
-          opt('', 'Auto (' + (auto ? auto.name : 'no match') + ')', !cfg.headerParams[h]) +
-          opt('__none', 'Own name', cfg.headerParams[h] === '__none') +
-          params.map((p) => opt(p.name, p.name, cfg.headerParams[h] === p.name)).join('') +
+        const hq = escapeHtml(h);
+        const cur = paramFor(h);
+        const own = cfg.headerParams[h] === '__none';
+        if ((cur || own) && editHeader !== h) {
+          return '<div class="kpi-row"><span class="kpi-col" title="' + hq + '">' + hq + '</span>' +
+            '<span class="kpi-fixed">' + (own ? 'own name' : '← ' + escapeHtml(cur.name)) + '</span>' +
+            '<button class="kpi-link" data-action="hp-change" data-col="' + hq + '">change</button></div>';
+        }
+        const pool = sheetParams();
+        const list = cur && pool.indexOf(cur) < 0 ? pool.concat([cur]) : pool;
+        return '<div class="kpi-row"><span class="kpi-col" title="' + hq + '">' + hq + '</span>' +
+          '<select data-hp="' + hq + '">' + opt('', cur ? '— keep ' + cur.name + ' —' : '— choose parameter —', true) +
+          list.map((p) => opt(p.name, p.name, false)).join('') + opt('__none', 'No parameter (own name)', false) +
           '</select></div>';
-      }).join('');
+      }).join('') +
+        '<div class="kpi-hint">' + (cfg.relevant.length
+          ? 'Only parameters that changed this sheet\'s data are listed. <button class="kpi-link" data-action="reset-detected">Reset</button>'
+          : 'All workbook parameters are listed. Change the sheet\'s parameter once and the list narrows to what this sheet uses.') + '</div>';
     }
 
     panelEl.innerHTML =
@@ -520,8 +542,9 @@
     const t = e.target;
     if (!t || !t.dataset) return;
     if (t.dataset.hp !== undefined) {
-      if (t.value) cfg.headerParams[t.dataset.hp] = t.value; else delete cfg.headerParams[t.dataset.hp];
-      applyAndSave(false);
+      if (t.value) cfg.headerParams[t.dataset.hp] = t.value;
+      editHeader = null;
+      applyAndSave(true);
       return;
     }
     if (t.dataset.col !== undefined && t.dataset.field) {
@@ -558,6 +581,8 @@
     if (!t) return;
     const act = t.dataset.action;
     if (act === 'close') { panelEl.hidden = true; return; }
+    if (act === 'hp-change') { editHeader = t.dataset.col; renderPanel(); return; }
+    if (act === 'reset-detected') { cfg.relevant = []; applyAndSave(true); return; }
     if (act === 'col-up' || act === 'col-down') { moveColumn(t.dataset.col, act === 'col-up' ? -1 : 1); applyAndSave(true); return; }
     if (act === 'reset-order') { cfg.colOrder = []; rebuildTable(); renderPanel(); saveCfg(); return; }
     if (act === 'add-rule') { cfg.rules.push(defaultRule('topbottom')); applyAndSave(true); return; }
@@ -784,6 +809,34 @@
     }
   }
 
+  // ---------- learn which parameters belong to this sheet ----------
+  // A data change counts for a parameter only when it is the MOST RECENT parameter change and the
+  // data followed (or preceded) it within this window, so an unrelated parameter changed just before
+  // is not picked up.
+  const RELEVANCE_WINDOW = 2500;
+  let lastDataChangeAt = 0;
+  let lastParam = { name: '', at: 0 };
+
+  function markRelevant(name) {
+    if (!name || cfg.relevant.indexOf(name) >= 0) return;
+    cfg.relevant.push(name);
+    saveCfg();
+  }
+
+  function onParamChanged(name) {
+    const now = Date.now();
+    lastParam = { name: name, at: now };
+    if (now - lastDataChangeAt < RELEVANCE_WINDOW) markRelevant(name);
+    return refresh();
+  }
+
+  function onDataChanged() {
+    const now = Date.now();
+    lastDataChangeAt = now;
+    if (now - lastParam.at < RELEVANCE_WINDOW) markRelevant(lastParam.name);
+    return refresh();
+  }
+
   // ---------- Tableau wiring ----------
   async function loadParams(worksheet) {
     try {
@@ -792,7 +845,7 @@
       params.forEach((p) => {
         if (listened[p.name]) return;
         listened[p.name] = true;
-        p.addEventListener(tableau.TableauEventType.ParameterChanged, refresh);
+        p.addEventListener(tableau.TableauEventType.ParameterChanged, () => onParamChanged(p.name));
       });
     } catch (err) {
       params = [];
@@ -834,7 +887,7 @@
       loadCfg();
       setStatus('Connected to Tableau');
       const worksheet = tableau.extensions.worksheetContent.worksheet;
-      worksheet.addEventListener(tableau.TableauEventType.SummaryDataChanged, refresh);
+      worksheet.addEventListener(tableau.TableauEventType.SummaryDataChanged, onDataChanged);
       await refresh();
     } catch (err) {
       console.error(err);
