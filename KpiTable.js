@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const VERSION = 'v11';
+  const VERSION = 'v13';
   const DATE_PARTS = ['YEAR', 'QUARTER', 'MONTH', 'WEEK', 'DAY', 'HOUR', 'MINUTE', 'SECOND'];
   const TEXT_TYPES = ['string', 'bool', 'date', 'date-time'];
   const LS_KEY = 'kpitable.cfg';
@@ -17,7 +17,6 @@
   let paramsNote = '';       // why params are empty, if they are
   let lastRaw = null;        // raw data from Tableau, kept so order changes can be re-applied
   let cfg = { rules: [], headerParams: {}, colFormats: {}, colOrder: [], relevant: [], colDims: [], rowDims: [], rowSort: '' };
-  let editHeader = null;     // dynamic column whose parameter list is open in Settings
   let saveMsg = '';
   let saveTimer = null;
   let panelEl = null;
@@ -423,62 +422,24 @@
     drawTable();
   }
 
-  // ---------- header labels from parameters ----------
-  // Columns whose name contains "Dynamic" (e.g. "Dynamic Dimension") take the title from
-  // the parameter whose name shares the most words with the column name.
-  const STOP_WORDS = ['dynamic', 'select', 'selected', 'selector', 'selection', 'pick', 'choose', 'chosen',
-    'parameter', 'param', 'by', 'the', 'a', 'of', 'for', 'sel'];
-  function words(s) {
-    return String(s).toLowerCase().split(/[^a-z0-9]+/)
-      .filter((w) => w && STOP_WORDS.indexOf(w) < 0).map((w) => w.replace(/s$/, ''));
-  }
+  // ---------- column titles from parameters ----------
+  // Rule: a column whose name contains "Dynamic" takes its title from the parameter with the SAME name
+  // (ignoring AGG()/SUM()/... around the column name, and upper/lower case). The title is the
+  // parameter's currently selected value. No setting, no choice.
   function isDynamicName(name) { return /dynamic/i.test(name); }
 
-  // Parameters that matter for THIS sheet: the ones seen changing together with this sheet's data.
-  // Until one has been seen, every workbook parameter is a candidate.
-  function sheetParams() {
-    const rel = params.filter((p) => cfg.relevant.indexOf(p.name) >= 0);
-    return rel.length ? rel : params;
-  }
-
-  // Automatic column -> parameter assignment for every "Dynamic" column on this sheet that has no
-  // explicit choice: first by shared words, then - only if exactly one column and one parameter
-  // are left over - by elimination. A parameter is never given to two columns.
-  function autoMap() {
-    const map = {};
-    if (!lastFlat || !params.length) return map;
-    const cols = lastFlat.headers.filter((h) => isDynamicName(h) && !cfg.headerParams[h]);
-    const taken = Object.keys(cfg.headerParams).map((k) => cfg.headerParams[k]).filter((x) => x && x !== '__none');
-    const pool = sheetParams().filter((p) => taken.indexOf(p.name) < 0);
-    const used = {};
-    cols.forEach((h) => {
-      const cw = words(h);
-      let best = null;
-      let bestScore = 0;
-      let tie = false;
-      pool.forEach((p) => {
-        if (used[p.name]) return;
-        const pw = words(p.name);
-        const score = cw.filter((w) => pw.indexOf(w) >= 0).length;
-        if (score > bestScore) { best = p; bestScore = score; tie = false; } else if (score > 0 && score === bestScore) tie = true;
-      });
-      if (best && !tie) { map[h] = best; used[best.name] = true; }
-    });
-    const restCols = cols.filter((h) => !map[h]);
-    const restPool = pool.filter((p) => !used[p.name]);
-    if (restCols.length === 1 && restPool.length === 1) map[restCols[0]] = restPool[0];
-    return map;
-  }
-
-  function autoParam(name) {
-    return isDynamicName(name) ? (autoMap()[name] || null) : null;
+  function baseFieldName(name) {
+    let n = String(name).trim();
+    const rx = /^(agg|sum|avg|min|max|median|count|countd|attr)\((.*)\)$/i;
+    let m = rx.exec(n);
+    while (m) { n = m[2].trim(); m = rx.exec(n); }
+    return n;
   }
 
   function paramFor(name) {
-    const o = cfg.headerParams[name];
-    if (o === '__none') return null;
-    if (o) return params.find((x) => x.name === o) || null;
-    return autoParam(name);
+    if (!isDynamicName(name)) return null;
+    const base = baseFieldName(name).toLowerCase();
+    return params.find((p) => String(p.name).trim().toLowerCase() === base) || null;
   }
 
   function headerLabel(name) {
@@ -489,33 +450,55 @@
     return text == null || text === '' ? name : String(text);
   }
 
+  // Header rows as {text, col, cs (colspan), rs (rowspan), cls}. With a pivot the month (or other
+  // column dimension) sits under the measure title; with several measures the measures sit under
+  // each month. Used for both the screen and the Excel file.
+  function headerLayout(t) {
+    const n = t.headers.length;
+    if (!t.groups.some((g) => g)) {
+      return [t.headers.map((h, c) => ({ text: headerLabel(t.measureOf[c]), col: c, cs: 1, rs: 1 }))];
+    }
+    const top = [];
+    const sub = [];
+    if (measureCount(t) > 1) {
+      let c = 0;
+      while (c < n) {
+        if (!t.groups[c]) {
+          top.push({ text: headerLabel(t.measureOf[c]), col: c, cs: 1, rs: 2 });
+          c++;
+        } else {
+          let k = 1;
+          while (c + k < n && t.groups[c + k] === t.groups[c]) k++;
+          top.push({ text: t.groups[c], col: c, cs: k, rs: 1, cls: 'kpi-group' });
+          for (let j = c; j < c + k; j++) sub.push({ text: headerLabel(t.measureOf[j]), col: j, cs: 1, rs: 1, cls: 'kpi-h2' });
+          c += k;
+        }
+      }
+    } else {
+      let first = -1;
+      let cnt = 0;
+      for (let c = 0; c < n; c++) {
+        if (!t.groups[c]) {
+          top.push({ text: headerLabel(t.measureOf[c]), col: c, cs: 1, rs: 2 });
+        } else {
+          if (first < 0) first = c;
+          cnt++;
+          sub.push({ text: t.groups[c], col: c, cs: 1, rs: 1, cls: 'kpi-h2' });
+        }
+      }
+      top.push({ text: headerLabel(t.measureOf[first]), col: first, cs: cnt, rs: 1, cls: 'kpi-group' });
+    }
+    return [top, sub];
+  }
+
   // ---------- table rendering ----------
   function drawTable() {
     if (!lastTable) return;
     const t = lastTable;
     const styles = computeStyles(t, cfg.rules);
-    const grouped = t.groups.some((g) => g);
-    let head;
-    if (grouped && measureCount(t) > 1) {
-      let top = '';
-      let sub = '';
-      let c = 0;
-      while (c < t.headers.length) {
-        if (!t.groups[c]) {
-          top += '<th rowspan="2">' + escapeHtml(headerLabel(t.measureOf[c])) + '</th>';
-          c++;
-        } else {
-          let n = 1;
-          while (c + n < t.headers.length && t.groups[c + n] === t.groups[c]) n++;
-          top += '<th class="kpi-group" colspan="' + n + '">' + escapeHtml(t.groups[c]) + '</th>';
-          for (let k = c; k < c + n; k++) sub += '<th class="kpi-h2">' + escapeHtml(headerLabel(t.measureOf[k])) + '</th>';
-          c += n;
-        }
-      }
-      head = '<tr>' + top + '</tr><tr>' + sub + '</tr>';
-    } else {
-      head = '<tr>' + t.headers.map((h, c) => '<th>' + escapeHtml(colTitle(t, c)) + '</th>').join('') + '</tr>';
-    }
+    const head = headerLayout(t).map((hr) => '<tr>' + hr.map((h) =>
+      '<th' + (h.cls ? ' class="' + h.cls + '"' : '') + (h.cs > 1 ? ' colspan="' + h.cs + '"' : '') +
+      (h.rs > 1 ? ' rowspan="' + h.rs + '"' : '') + '>' + escapeHtml(h.text) + '</th>').join('') + '</tr>').join('');
     const body = t.rows.map((row, r) => {
       const cells = row.map((cell, c) => {
         const s = styles[r][c];
@@ -671,34 +654,16 @@
       ? cfg.rules.map((r) => ruleHtml(r, measures)).join('')
       : '<div class="kpi-hint">No rules yet. With no rules every value uses the same text color.</div>';
 
-    // Only "Dynamic ..." columns (or ones set up earlier) are listed. A column that already has a
-    // parameter shows it as fixed text; the list opens only for an unmatched column or "change".
-    const dynCols = headers.filter((h) => isDynamicName(h) || cfg.headerParams[h]);
+    const dynCols = headers.filter(isDynamicName);
     let hp;
-    if (!params.length) {
-      hp = '<div class="kpi-hint">' + escapeHtml(paramsNote || 'No parameters found on this worksheet.') + '</div>';
-    } else if (!dynCols.length) {
-      hp = '<div class="kpi-hint">No dynamic columns on this sheet. A column whose name contains "Dynamic" automatically shows the selected parameter value as its title.</div>';
+    if (!dynCols.length) {
+      hp = '<div class="kpi-hint">No dynamic columns on this sheet.</div>';
     } else {
       hp = dynCols.map((h) => {
-        const hq = escapeHtml(h);
-        const cur = paramFor(h);
-        const own = cfg.headerParams[h] === '__none';
-        if ((cur || own) && editHeader !== h) {
-          return '<div class="kpi-row"><span class="kpi-col" title="' + hq + '">' + hq + '</span>' +
-            '<span class="kpi-fixed">' + (own ? 'own name' : '← ' + escapeHtml(cur.name)) + '</span>' +
-            '<button class="kpi-link" data-action="hp-change" data-col="' + hq + '">change</button></div>';
-        }
-        const pool = sheetParams();
-        const list = cur && pool.indexOf(cur) < 0 ? pool.concat([cur]) : pool;
-        return '<div class="kpi-row"><span class="kpi-col" title="' + hq + '">' + hq + '</span>' +
-          '<select data-hp="' + hq + '">' + opt('', cur ? '— keep ' + cur.name + ' —' : '— choose parameter —', true) +
-          list.map((p) => opt(p.name, p.name, false)).join('') + opt('__none', 'No parameter (own name)', false) +
-          '</select></div>';
-      }).join('') +
-        '<div class="kpi-hint">' + (cfg.relevant.length
-          ? 'Only parameters that changed this sheet\'s data are listed. <button class="kpi-link" data-action="reset-detected">Reset</button>'
-          : 'All workbook parameters are listed. Change the sheet\'s parameter once and the list narrows to what this sheet uses.') + '</div>';
+        const p = paramFor(h);
+        return '<div class="kpi-row"><span class="kpi-col" title="' + escapeHtml(h) + '">' + escapeHtml(h) + '</span><span class="kpi-fixed">' +
+          (p ? '← ' + escapeHtml(headerLabel(h)) : 'no parameter named "' + escapeHtml(baseFieldName(h)) + '"') + '</span></div>';
+      }).join('');
     }
 
     panelEl.innerHTML =
@@ -713,7 +678,7 @@
       '<h3>Conditional formatting</h3>' + rules +
       '<button class="kpi-link" data-action="add-rule">+ Add rule</button>' +
       '<h3>Dynamic column titles</h3>' +
-      '<div class="kpi-hint">Titles follow the parameter that is currently selected.</div>' + hp +
+      '<div class="kpi-hint">A column named "Dynamic ..." shows the selected value of the parameter with the same name.</div>' + hp +
       '<div class="kpi-hint" id="kpi-savemsg">' + escapeHtml(saveMsg) + '</div>';
   }
 
@@ -730,12 +695,6 @@
       cfg.rowSort = t.value;
       if (lastFlat) lastTable = applyPivot(lastFlat);
       applyAndSave(false);
-      return;
-    }
-    if (t.dataset.hp !== undefined) {
-      if (t.value) cfg.headerParams[t.dataset.hp] = t.value;
-      editHeader = null;
-      applyAndSave(true);
       return;
     }
     if (t.dataset.col !== undefined && t.dataset.field) {
@@ -785,8 +744,6 @@
     if (!t) return;
     const act = t.dataset.action;
     if (act === 'close') { panelEl.hidden = true; return; }
-    if (act === 'hp-change') { editHeader = t.dataset.col; renderPanel(); return; }
-    if (act === 'reset-detected') { cfg.relevant = []; applyAndSave(true); return; }
     if (act === 'col-up' || act === 'col-down') { moveColumn(t.dataset.col, act === 'col-up' ? -1 : 1); applyAndSave(true); return; }
     if (act === 'reset-order') { cfg.colOrder = []; rebuildTable(); renderPanel(); saveCfg(); return; }
     if (act === 'add-rule') { cfg.rules.push(defaultRule('topbottom')); applyAndSave(true); return; }
@@ -884,7 +841,7 @@
     return 'FF' + [m[1], m[2], m[3]].map((x) => ('0' + Number(x).toString(16)).slice(-2)).join('').toUpperCase();
   }
 
-  function buildXlsx(table) {
+  function buildXlsx(table, sheetName) {
     const styles = computeStyles(table, cfg.rules);
     const numFmts = [];          // custom number format codes, ids start at 164
     function fmtId(code) {
@@ -932,9 +889,22 @@
 
     const widths = table.headers.map((h, c) => colTitle(table, c).length);
     const rowsXml = [];
-    const headCells = table.headers.map((h, c) =>
-      '<c r="' + colLetter(c) + '1" s="1" t="inlineStr"><is><t xml:space="preserve">' + xmlEsc(colTitle(table, c)) + '</t></is></c>').join('');
-    rowsXml.push('<row r="1">' + headCells + '</row>');
+    const layout = headerLayout(table);
+    const hr = layout.length;
+    const merges = [];
+    const hdrCell = (ref, text) => (text == null
+      ? '<c r="' + ref + '" s="1"/>'
+      : '<c r="' + ref + '" s="1" t="inlineStr"><is><t xml:space="preserve">' + xmlEsc(text) + '</t></is></c>');
+    const hgrid = layout.map(() => ({}));
+    layout.forEach((rowCells, ri) => rowCells.forEach((h) => {
+      hgrid[ri][h.col] = hdrCell(colLetter(h.col) + (ri + 1), h.text);
+      for (let k = 1; k < h.cs; k++) hgrid[ri][h.col + k] = hdrCell(colLetter(h.col + k) + (ri + 1), null);
+      if (h.rs > 1) hgrid[ri + 1][h.col] = hdrCell(colLetter(h.col) + (ri + 2), null);
+      if (h.cs > 1 || h.rs > 1) merges.push(colLetter(h.col) + (ri + 1) + ':' + colLetter(h.col + h.cs - 1) + (ri + h.rs));
+    }));
+    hgrid.forEach((g, ri) => {
+      rowsXml.push('<row r="' + (ri + 1) + '">' + Object.keys(g).map(Number).sort((a, b) => a - b).map((k) => g[k]).join('') + '</row>');
+    });
 
     table.rows.forEach((row, r) => {
       const cells = row.map((cell, c) => {
@@ -942,20 +912,21 @@
         const st = styles[r][c];
         const s = xfId(table.isMeasure[c] && cell.n != null ? colFmt[c] : 0,
           st ? cssToArgb(st.bg) : null, !!(st && st.fg === '#ffffff'), table.isTotal[r]);
-        const ref = colLetter(c) + (r + 2);
+        const ref = colLetter(c) + (r + 1 + hr);
         if (table.isMeasure[c] && cell.n != null) return '<c r="' + ref + '" s="' + s + '"><v>' + cell.n + '</v></c>';
         if (cell.t === '') return '<c r="' + ref + '" s="' + s + '"/>';
         return '<c r="' + ref + '" s="' + s + '" t="inlineStr"><is><t xml:space="preserve">' + xmlEsc(cell.t) + '</t></is></c>';
       }).join('');
-      rowsXml.push('<row r="' + (r + 2) + '">' + cells + '</row>');
+      rowsXml.push('<row r="' + (r + 1 + hr) + '">' + cells + '</row>');
     });
 
     const cols = widths.map((w, i) =>
       '<col min="' + (i + 1) + '" max="' + (i + 1) + '" width="' + Math.min(40, Math.max(10, w + 2)) + '" customWidth="1"/>').join('');
     const sheet = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
       '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
-      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
-      '<cols>' + cols + '</cols><sheetData>' + rowsXml.join('') + '</sheetData></worksheet>';
+      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="' + hr + '" topLeftCell="A' + (hr + 1) + '" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+      '<cols>' + cols + '</cols><sheetData>' + rowsXml.join('') + '</sheetData>' +
+      (merges.length ? '<mergeCells count="' + merges.length + '">' + merges.map((m) => '<mergeCell ref="' + m + '"/>').join('') + '</mergeCells>' : '') + '</worksheet>';
 
     const fillsXml = '<fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>' +
       '<fill><patternFill patternType="solid"><fgColor rgb="FFF1EEF9"/><bgColor indexed="64"/></patternFill></fill>' +
@@ -984,7 +955,7 @@
       { name: '_rels/.rels', text: head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>' },
       { name: 'xl/workbook.xml', text: head + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
-        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="KPI Table" sheetId="1" r:id="rId1"/></sheets></workbook>' },
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="' + xmlEsc(String(sheetName || 'Report').replace(/[\\[\]:*?\/]/g, ' ').trim().slice(0, 31) || 'Report') + '" sheetId="1" r:id="rId1"/></sheets></workbook>' },
       { name: 'xl/_rels/workbook.xml.rels', text: head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
         '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>' },
@@ -993,14 +964,33 @@
     ]);
   }
 
+  // The worksheet's name, e.g. "Yp.Ot.Kp.06 Self-Service 2 Levels".
+  function reportName() {
+    try {
+      const n = tableau.extensions.worksheetContent.worksheet.name;
+      if (n) return String(n);
+    } catch (e) { /* ignore */ }
+    return 'Report';
+  }
+
+  function safeFileName(name) {
+    return String(name).replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim() || 'Report';
+  }
+
+  function localDate() {
+    const d = new Date();
+    const pad = (n) => (n < 10 ? '0' : '') + n;
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+
   function exportXlsx() {
     if (!lastTable) { setStatus('Nothing to export yet'); return; }
     try {
-      const blob = buildXlsx(lastTable);
+      const blob = buildXlsx(lastTable, reportName());
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'KPI_table_' + new Date().toISOString().slice(0, 10) + '.xlsx';
+      a.download = safeFileName(reportName()) + ' ' + localDate() + '.xlsx';
       document.body.appendChild(a);
       a.click();
       setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1500);
@@ -1013,34 +1003,6 @@
     }
   }
 
-  // ---------- learn which parameters belong to this sheet ----------
-  // A data change counts for a parameter only when it is the MOST RECENT parameter change and the
-  // data followed (or preceded) it within this window, so an unrelated parameter changed just before
-  // is not picked up.
-  const RELEVANCE_WINDOW = 2500;
-  let lastDataChangeAt = 0;
-  let lastParam = { name: '', at: 0 };
-
-  function markRelevant(name) {
-    if (!name || cfg.relevant.indexOf(name) >= 0) return;
-    cfg.relevant.push(name);
-    saveCfg();
-  }
-
-  function onParamChanged(name) {
-    const now = Date.now();
-    lastParam = { name: name, at: now };
-    if (now - lastDataChangeAt < RELEVANCE_WINDOW) markRelevant(name);
-    return refresh();
-  }
-
-  function onDataChanged() {
-    const now = Date.now();
-    lastDataChangeAt = now;
-    if (now - lastParam.at < RELEVANCE_WINDOW) markRelevant(lastParam.name);
-    return refresh();
-  }
-
   // ---------- Tableau wiring ----------
   async function loadParams(worksheet) {
     try {
@@ -1049,7 +1011,7 @@
       params.forEach((p) => {
         if (listened[p.name]) return;
         listened[p.name] = true;
-        p.addEventListener(tableau.TableauEventType.ParameterChanged, () => onParamChanged(p.name));
+        p.addEventListener(tableau.TableauEventType.ParameterChanged, refresh);
       });
     } catch (err) {
       params = [];
@@ -1091,7 +1053,7 @@
       loadCfg();
       setStatus('Connected to Tableau');
       const worksheet = tableau.extensions.worksheetContent.worksheet;
-      worksheet.addEventListener(tableau.TableauEventType.SummaryDataChanged, onDataChanged);
+      worksheet.addEventListener(tableau.TableauEventType.SummaryDataChanged, refresh);
       await refresh();
     } catch (err) {
       console.error(err);
